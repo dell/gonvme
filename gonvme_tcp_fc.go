@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/dell/csmlog"
 )
@@ -44,7 +46,49 @@ const (
 	// NVMeNoObjsFoundExitCode exit code indicates that no records/targets/sessions/portals
 	// found to execute operation on
 	NVMeNoObjsFoundExitCode = 21
+
+	// NVMeCLIBinaryPath is the option key for an absolute nvme-cli binary path that is
+	// checked before the default locations
+	NVMeCLIBinaryPath = "nvmecli_binary_path"
 )
+
+var (
+	// ErrNVMeCLIUnavailable is returned by nvme-cli operations when no valid binary was resolved
+	ErrNVMeCLIUnavailable = errors.New("NVMe operations unavailable: nvme-cli binary not found at any path")
+
+	// ErrNVMeCLIPathNotAbsolute rejects a configured nvme-cli path that does not start with "/"
+	ErrNVMeCLIPathNotAbsolute = errors.New("Configured nvme-cli path must be an absolute path (starting with /)")
+
+	// ErrNVMeCLIPathTraversal rejects a configured nvme-cli path containing a ".." component
+	ErrNVMeCLIPathTraversal = errors.New("Configured nvme-cli path contains path traversal component (..)")
+
+	// ErrNVMeCLIPathChrootEscape rejects a configured nvme-cli path that leaves the chroot root
+	ErrNVMeCLIPathChrootEscape = errors.New("Configured nvme-cli path escapes chroot root after canonicalization")
+)
+
+// NVMeCLIResolution describes the outcome of nvme-cli binary path resolution
+type NVMeCLIResolution struct {
+	// ResolvedPath is the unprefixed binary path used for execution; empty when unavailable
+	ResolvedPath string
+	// Source is "configured" or "default"; empty when unavailable
+	Source string
+	// ConfiguredPath is the normalized configured path; empty when not configured
+	ConfiguredPath string
+	// PathsChecked lists the unprefixed candidates in the order they were evaluated
+	PathsChecked []string
+	// Err is nil when a binary was resolved, ErrNVMeCLIUnavailable when none was found,
+	// or the configured-path validation error when HardRejected is true
+	Err error
+	// HardRejected reports that the configured path failed a security validation and
+	// default paths were not tried
+	HardRejected bool
+}
+
+var statPath = os.Stat
+
+var lstatPath = os.Lstat
+
+var evalSymlinksPath = filepath.EvalSymlinks
 
 var (
 	fcHostPath = "/sys/class/fc_host/host*"
@@ -72,14 +116,27 @@ var getCommandContext = func(ctx context.Context, name string, arg ...string) co
 }
 
 var getPaths = func() []string {
-	return []string{"/sbin/nvme", "/usr/sbin/nvme"}
+	return []string{"/sbin/nvme", "/usr/sbin/nvme", "/usr/local/sbin/nvme"}
 }
+
+const (
+	nvmeCLISourceConfigured = "configured"
+	nvmeCLISourceDefault    = "default"
+)
 
 // NVMe provides many nvme-specific functions
 type NVMe struct {
 	NVMeType
 	sessionParser NVMeSessionParser
 	NVMeCommand   string
+	resolution    NVMeCLIResolution
+}
+
+// NVMeCLIResolution returns the nvme-cli binary path resolution outcome
+func (nvme *NVMe) NVMeCLIResolution() NVMeCLIResolution {
+	res := nvme.resolution
+	res.PathsChecked = append([]string(nil), nvme.resolution.PathsChecked...)
+	return res
 }
 
 // NewNVMe - returns a new NVMe client
@@ -91,41 +148,250 @@ func NewNVMe(opts map[string]string) *NVMe {
 		},
 	}
 	nvme.sessionParser = &sessionParser{}
+	nvme.resolveNVMeCLI()
+	return &nvme
+}
 
-	paths := getPaths()
-	for _, path := range paths {
-		pathCopy := path
-		if nvme.getChrootDirectory() != "/" {
-			path = nvme.getChrootDirectory() + path
+// resolveNVMeCLI selects the nvme-cli binary: the configured path first, then the defaults.
+func (nvme *NVMe) resolveNVMeCLI() {
+	res := &nvme.resolution
+	type candidate struct{ path, source string }
+	var candidates []candidate
+	if configured := strings.TrimSpace(nvme.options[NVMeCLIBinaryPath]); configured != "" {
+		normalized, err := nvme.validateConfiguredNVMeCLIPath(configured)
+		if err != nil {
+			res.ConfiguredPath = configured
+			res.PathsChecked = []string{configured}
+			res.Err = err
+			res.HardRejected = true
+			csmlog.WithFields(csmlog.Fields{
+				"path":             configured,
+				"source":           nvmeCLISourceConfigured,
+				"rejection_reason": nvmeCLIRejectionReason(err),
+			}).Error(err.Error())
+			nvme.logNVMeCLIUnavailable()
+			return
 		}
-
-		info, err := os.Stat(path)
-		if os.IsNotExist(err) {
-			csmlog.WithFields(csmlog.Fields{
-				"path": path,
-			}).Error("Path does not exist")
-		} else if err != nil {
-			csmlog.WithFields(csmlog.Fields{
-				"path":  path,
-				"error": err,
-			}).Error("Unable to access path")
-		} else if info.IsDir() {
-			csmlog.WithFields(csmlog.Fields{
-				"path": path,
-			}).Error("Path is a directory, not an executable")
-		} else {
-			csmlog.WithFields(csmlog.Fields{
-				"path": path,
-			}).Info("Path exists and is an executable")
-			nvme.NVMeCommand = pathCopy
-			csmlog.WithFields(csmlog.Fields{
-				"nvme_command": nvme.NVMeCommand,
-			}).Info("NVMe command path set")
-			break
-		}
+		res.ConfiguredPath = normalized
+		candidates = append(candidates, candidate{normalized, nvmeCLISourceConfigured})
+	}
+	for _, p := range getPaths() {
+		candidates = append(candidates, candidate{p, nvmeCLISourceDefault})
 	}
 
-	return &nvme
+	for _, c := range candidates {
+		res.PathsChecked = append(res.PathsChecked, c.path)
+		check := nvme.checkNVMeCLICandidate(c.path, c.source)
+		nvme.logNVMeCLICandidate(c.path, c.source, check)
+		if check.reason == "" {
+			nvme.NVMeCommand = c.path
+			res.ResolvedPath = c.path
+			res.Source = c.source
+			csmlog.WithFields(csmlog.Fields{
+				"resolved_path": c.path,
+				"source":        c.source,
+				"paths_checked": res.PathsChecked,
+			}).Infof("NVMe-CLI path: %s (source: %s)", c.path, c.source)
+			nvme.checkNVMeCLIIdentity()
+			return
+		}
+	}
+	res.Err = ErrNVMeCLIUnavailable
+	nvme.logNVMeCLIUnavailable()
+}
+
+// nvmeCLIIdentityCheckTimeout bounds the startup "nvme version" check.
+const nvmeCLIIdentityCheckTimeout = 5 * time.Second
+
+// checkNVMeCLIIdentity runs "<path> version" as a warning-only sanity check.
+func (nvme *NVMe) checkNVMeCLIIdentity() {
+	ctx, cancel := context.WithTimeout(context.Background(), nvmeCLIIdentityCheckTimeout)
+	defer cancel()
+	exe := nvme.buildNVMeCommand([]string{nvme.NVMeCommand, "version"})
+	out, err := getCommandContext(ctx, exe[0], exe[1:]...).Output() // #nosec G204
+	if err != nil {
+		csmlog.WithFields(csmlog.Fields{
+			"path":  nvme.NVMeCommand,
+			"error": err.Error(),
+		}).Warnf("nvme-cli identity check failed for %s: %v", nvme.NVMeCommand, err)
+		return
+	}
+	csmlog.WithFields(csmlog.Fields{
+		"path":    nvme.NVMeCommand,
+		"version": strings.TrimSpace(string(out)),
+	}).Info("nvme-cli identity check succeeded")
+}
+
+func (nvme *NVMe) logNVMeCLIUnavailable() {
+	message := "NVMe-CLI binary not found at any path"
+	if nvme.resolution.HardRejected {
+		message = "NVMe-CLI configured path rejected"
+	}
+	csmlog.WithFields(csmlog.Fields{
+		"unavailable":   true,
+		"paths_checked": nvme.resolution.PathsChecked,
+		"error":         nvme.resolution.Err.Error(),
+	}).Error(message)
+}
+
+// logNVMeCLICandidate emits the single structured trace entry for one checked candidate.
+func (nvme *NVMe) logNVMeCLICandidate(candidate, source string, check nvmeCLICandidateCheck) {
+	configured := source == nvmeCLISourceConfigured
+	fields := csmlog.Fields{
+		"path":             candidate,
+		"source":           source,
+		"exists":           check.exists,
+		"is_dir":           check.isDir,
+		"is_symlink":       check.isSymlink,
+		"executable":       check.executable,
+		"rejection_reason": check.reason,
+	}
+	if nvme.getChrootDirectory() != "/" {
+		fields["chroot_path"] = check.fsPath
+	}
+	if check.statErr != nil {
+		fields["error"] = check.statErr.Error()
+	}
+	log := csmlog.WithFields(fields)
+
+	switch check.reason {
+	case "":
+		if configured {
+			log.Infof("%s: found, executable, not symlink", candidate)
+		} else {
+			log.Infof("%s: found", candidate)
+		}
+	case "not_found":
+		if configured {
+			log.Errorf("Configured NVMe-CLI path %s not found", candidate)
+		} else {
+			log.Infof("%s: not found", candidate)
+		}
+	case "symlink":
+		log.Errorf("Configured nvme-cli path %s is a symlink; rejected for security", candidate)
+	case "directory":
+		if configured {
+			log.Errorf("Configured nvme-cli path %s is a directory, not a file", candidate)
+		} else {
+			log.Errorf("%s: is a directory, not an executable", candidate)
+		}
+	case "not_executable":
+		log.Errorf("NVMe-CLI binary at %s is not executable (permission denied)", candidate)
+	case "chroot_escape":
+		log.Errorf("Configured NVMe-CLI path %s resolves outside the chroot", candidate)
+	default:
+		log.Errorf("Unable to access NVMe-CLI path %s", candidate)
+	}
+}
+
+// nvmeCLIRejectionReason maps a hard-rejection validation error to its log reason.
+func nvmeCLIRejectionReason(err error) string {
+	switch {
+	case errors.Is(err, ErrNVMeCLIPathNotAbsolute):
+		return "not_absolute"
+	case errors.Is(err, ErrNVMeCLIPathChrootEscape):
+		return "chroot_escape"
+	default:
+		return "traversal"
+	}
+}
+
+// validateConfiguredNVMeCLIPath enforces the security rules for a configured path and
+// returns it normalized. Errors are hard rejections: default paths must not be tried.
+func (nvme *NVMe) validateConfiguredNVMeCLIPath(configured string) (string, error) {
+	if !strings.HasPrefix(configured, "/") {
+		return "", ErrNVMeCLIPathNotAbsolute
+	}
+	// Check for path traversal components before chroot escape to match ER scenario
+	for _, part := range strings.Split(configured, "/") {
+		if part == ".." {
+			return "", ErrNVMeCLIPathTraversal
+		}
+	}
+	if chroot := nvme.getChrootDirectory(); chroot != "/" {
+		root := filepath.Clean(chroot)
+		if full := filepath.Clean(chroot + "/" + configured); full != root && !strings.HasPrefix(full, root+"/") {
+			return "", ErrNVMeCLIPathChrootEscape
+		}
+	}
+	return filepath.Clean(configured), nil
+}
+
+// nvmeCLICandidateCheck is the filesystem verdict for one nvme-cli candidate path.
+type nvmeCLICandidateCheck struct {
+	fsPath     string
+	exists     bool
+	isDir      bool
+	isSymlink  bool
+	executable bool
+	statErr    error
+	// reason is empty when the candidate is usable, otherwise a short rejection reason
+	reason string
+}
+
+// checkNVMeCLICandidate inspects candidate under the chroot. Configured paths use lstat so
+// symlinks can be rejected; default paths keep symlink-following stat semantics.
+func (nvme *NVMe) checkNVMeCLICandidate(candidate, source string) nvmeCLICandidateCheck {
+	configured := source == nvmeCLISourceConfigured
+	check := nvmeCLICandidateCheck{fsPath: filepath.Join(nvme.getChrootDirectory(), candidate)}
+	stat := statPath
+	if configured {
+		stat = lstatPath
+	}
+	info, err := stat(check.fsPath)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		check.reason = "not_found"
+	case err != nil:
+		check.statErr = err
+		check.reason = "stat_error"
+	default:
+		check.exists = true
+		check.isSymlink = info.Mode()&os.ModeSymlink != 0
+		check.isDir = info.IsDir()
+		check.executable = info.Mode().Perm()&0o111 != 0
+		if configured && checkParentPathEscapesChroot(nvme, check.fsPath) {
+			check.reason = "chroot_escape"
+			return check
+		}
+		switch {
+		case configured && check.isSymlink:
+			check.reason = "symlink"
+		case check.isDir:
+			check.reason = "directory"
+		case !check.executable:
+			check.reason = "not_executable"
+		}
+	}
+	return check
+}
+
+// checkParentPathEscapesChroot resolves configured-path parent directories before accepting
+// the candidate. This prevents an intermediate symlink from redirecting the configured path
+// outside the chroot.
+func checkParentPathEscapesChroot(nvme *NVMe, fsPath string) bool {
+	parent, err := evalSymlinksPath(filepath.Dir(fsPath))
+	if err != nil {
+		return true
+	}
+	root, err := evalSymlinksPath(filepath.Clean(nvme.getChrootDirectory()))
+	if err != nil {
+		return true
+	}
+	relative, err := filepath.Rel(root, parent)
+	return err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+// nvmeCLIUnavailableError returns nil when an nvme-cli binary was resolved, otherwise the
+// error every nvme-cli backed operation must return.
+func (nvme *NVMe) nvmeCLIUnavailableError() error {
+	if nvme.NVMeCommand != "" {
+		return nil
+	}
+	if nvme.resolution.HardRejected {
+		return fmt.Errorf("NVMe operations unavailable: %w", nvme.resolution.Err)
+	}
+	return ErrNVMeCLIUnavailable
 }
 
 func (nvme *NVMe) getChrootDirectory() string {
@@ -212,6 +478,9 @@ func (nvme *NVMe) discoverNVMeTCPTargetsContext(ctx context.Context, address str
 }
 
 func (nvme *NVMe) discoverNVMeTCPTargetsWithCommand(ctx context.Context, address string, login bool, commandFactory func(context.Context, string, ...string) command) ([]NVMeTarget, error) {
+	if err := nvme.nvmeCLIUnavailableError(); err != nil {
+		return []NVMeTarget{}, err
+	}
 	// TODO: add injection check on address
 	// nvme discovery is done via nvme cli
 	// nvme discover -t tcp -a <NVMe interface IP> -s <port>
@@ -348,6 +617,9 @@ func (nvme *NVMe) discoverNVMeFCTargets(targetAddress string, login bool) ([]NVM
 	// nvme discovery is done via nvme cli
 	// nvme discover -t fc -a traddr -w host_traddr
 	// where traddr = nn-<Target_WWNN>:pn-<Target_WWPN> and host_traddr = nn-<Initiator_WWNN>:pn-<Initiator_WWPN>
+	if err := nvme.nvmeCLIUnavailableError(); err != nil {
+		return []NVMeTarget{}, err
+	}
 
 	var out []byte
 	FCHostsInfo, err := nvme.getFCHostInfo()
@@ -585,6 +857,9 @@ func (nvme *NVMe) nvmeTCPConnect(target NVMeTarget, duplicateConnect bool) error
 	// nvme connect is done via the nvme cli
 	// nvme connect -t tcp -n <target NQN> -a <NVMe interface IP> -s 4420
 	// D allows duplicate connections between same transport host and subsystem port
+	if err := nvme.nvmeCLIUnavailableError(); err != nil {
+		return err
+	}
 	var exe []string
 	if duplicateConnect {
 		exe = nvme.buildNVMeCommand([]string{nvme.NVMeCommand, "connect", "-t", "tcp", "-n", target.TargetNqn, "-a", target.Portal, "-s", NVMePort, "--ctrl-loss-tmo=-1", "-D"})
@@ -679,6 +954,9 @@ func (nvme *NVMe) nvmeFCConnect(target NVMeTarget, duplicateConnect bool) error 
 	// nvme connect -t fc -a traddr -w host_traddr -n target_nqn
 	// where traddr = nn-<Target_WWNN>:pn-<Target_WWPN> and host_traddr = nn-<Initiator_WWNN>:pn-<Initiator_WWPN>
 	// D allows duplicate connections between same transport host and subsystem port
+	if err := nvme.nvmeCLIUnavailableError(); err != nil {
+		return err
+	}
 	var exe []string
 	if duplicateConnect {
 		exe = nvme.buildNVMeCommand([]string{nvme.NVMeCommand, "connect", "-t", "fc", "-a", target.Portal, "-w", target.HostAdr, "-n", target.TargetNqn, "--ctrl-loss-tmo=-1", "-D"})
@@ -775,6 +1053,9 @@ func (nvme *NVMe) NVMeDisconnect(target NVMeTarget) error {
 func (nvme *NVMe) nvmeDisconnect(target NVMeTarget) error {
 	// nvme disconnect is done via the nvme cli
 	// nvme disconnect -n <target NQN>
+	if err := nvme.nvmeCLIUnavailableError(); err != nil {
+		return err
+	}
 	exe := nvme.buildNVMeCommand([]string{nvme.NVMeCommand, "disconnect", "-n", target.TargetNqn})
 	cmd := getCommand(exe[0], exe[1:]...) // #nosec G204
 
@@ -797,7 +1078,10 @@ func (nvme *NVMe) nvmeDisconnect(target NVMeTarget) error {
 
 // ListNVMeDeviceAndNamespace returns the NVMe device paths and namespace of each of the NVMe device.
 func (nvme *NVMe) ListNVMeDeviceAndNamespace() ([]DevicePathAndNamespace, error) {
-	exe := nvme.buildNVMeCommand([]string{"nvme", "list", "-o", "json"})
+	if err := nvme.nvmeCLIUnavailableError(); err != nil {
+		return []DevicePathAndNamespace{}, err
+	}
+	exe := nvme.buildNVMeCommand([]string{nvme.NVMeCommand, "list", "-o", "json"})
 	cmd := getCommand(exe[0], exe[1:]...) // #nosec G204
 
 	output, err := cmd.Output()
@@ -917,6 +1201,9 @@ func (nvme *NVMe) ListNVMeNamespaceID(NVMeDeviceAndNamespace []DevicePathAndName
 	{/dev/nvme1n1 54} [0x36 0x37]
 	{/dev/nvme1n2 55} [0x36 0x37]
 	*/
+	if err := nvme.nvmeCLIUnavailableError(); err != nil {
+		return map[DevicePathAndNamespace][]string{}, err
+	}
 	namespaceIDs := make(map[DevicePathAndNamespace][]string)
 
 	var err error
@@ -924,7 +1211,7 @@ func (nvme *NVMe) ListNVMeNamespaceID(NVMeDeviceAndNamespace []DevicePathAndName
 
 		devicePath := devicePathAndNamespace.DevicePath
 
-		exe := nvme.buildNVMeCommand([]string{"nvme", "list-ns", devicePath})
+		exe := nvme.buildNVMeCommand([]string{nvme.NVMeCommand, "list-ns", devicePath})
 		/* nvme list-ns /dev/nvme0n1
 		[   0]:0x2401
 		[   1]:0x2406
@@ -960,10 +1247,13 @@ func (nvme *NVMe) ListNVMeNamespaceID(NVMeDeviceAndNamespace []DevicePathAndName
 
 // GetNVMeDeviceData returns the information (nguid and namespace) of an NVME device path
 func (nvme *NVMe) GetNVMeDeviceData(path string) (string, string, error) {
+	if err := nvme.nvmeCLIUnavailableError(); err != nil {
+		return "", "", err
+	}
 	var nguid string
 	var namespace string
 
-	exe := nvme.buildNVMeCommand([]string{"nvme", "id-ns", path})
+	exe := nvme.buildNVMeCommand([]string{nvme.NVMeCommand, "id-ns", path})
 	cmd := getCommand(exe[0], exe[1:]...) // #nosec G204
 
 	/*
@@ -1030,7 +1320,10 @@ func (nvme *NVMe) GetNVMeDeviceData(path string) (string, string, error) {
 
 // GetSessions queries information about  NVMe sessions
 func (nvme *NVMe) GetSessions() ([]NVMESession, error) {
-	exe := nvme.buildNVMeCommand([]string{"nvme", "list-subsys", "-o", "json"})
+	if err := nvme.nvmeCLIUnavailableError(); err != nil {
+		return []NVMESession{}, err
+	}
+	exe := nvme.buildNVMeCommand([]string{nvme.NVMeCommand, "list-subsys", "-o", "json"})
 	cmd := getCommand(exe[0], exe[1:]...) // #nosec G204
 
 	/*
@@ -1084,7 +1377,10 @@ func isNoObjsExitCode(err error) bool {
 
 // DeviceRescan rescan the NVMe controller device
 func (nvme *NVMe) DeviceRescan(device string) error {
-	exe := nvme.buildNVMeCommand([]string{"nvme", "ns-rescan", device})
+	if err := nvme.nvmeCLIUnavailableError(); err != nil {
+		return err
+	}
+	exe := nvme.buildNVMeCommand([]string{nvme.NVMeCommand, "ns-rescan", device})
 	cmd := getCommand(exe[0], exe[1:]...) // #nosec G204
 	_, err := cmd.Output()
 	if err != nil {

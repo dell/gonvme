@@ -795,6 +795,7 @@ func TestDiscoverNVMeTCPTargetsContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
+	nvme := NewNVMe(map[string]string{})
 	originalGetCommandContext := getCommandContext
 	defer func() { getCommandContext = originalGetCommandContext }()
 
@@ -805,7 +806,6 @@ func TestDiscoverNVMeTCPTargetsContextCancellation(t *testing.T) {
 		return &mockCommand{outErr: commandCtx.Err()}
 	}
 
-	nvme := NewNVMe(map[string]string{})
 	_, err := nvme.discoverNVMeTCPTargetsContext(ctx, "2001:db8::1", false)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.True(t, called)
