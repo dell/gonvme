@@ -9,13 +9,13 @@
         {
           "Name" : "nvme0",
           "Transport" : "tcp",
-          "Address" : "traddr=10.230.1.1,trsvcid=4420",
+          "Address" : "traddr=192.0.2.1,trsvcid=4420",
           "State" : "live"
         },
         {
           "Name" : "nvme1",
           "Transport" : "tcp",
-          "Address" : "traddr=10.230.1.2,trsvcid=4420,src_addr=10.230.1.4",
+          "Address" : "traddr=192.0.2.2,trsvcid=4420,src_addr=192.0.2.4",
           "State" : "deleting"
         }
       ]
